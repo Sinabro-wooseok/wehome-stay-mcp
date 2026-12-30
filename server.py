@@ -3,16 +3,30 @@ import json
 import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import wehome
 from tools import BY_NAME, TOOLS
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
-INFO = {"name": "wehome-stay-mcp", "title": "위홈 숙소 찾기", "version": "1.0.0"}
+INFO = {"name": "wehome-stay-mcp", "title": "위홈 숙소 찾기", "version": "1.0.1"}
 GUIDE = ("한국 숙소와 인천공항 밴 요금을 조회한다. 예약·결제·개인정보 수집은 하지 않는다. "
          "예약하려는 손님에게는 결과에 있는 위홈 주소를 안내한다.")
 MAX_BODY = 64_000
+ORIGIN_HOSTS = tuple(os.environ.get("ALLOWED_ORIGIN_HOSTS", "be-myagent.ai").split(","))
 log = logging.getLogger("wehome-stay-mcp")
+
+
+def origin_ok(origin):
+    """브라우저가 붙이는 Origin은 허용한 사이트만 받는다. 서버끼리 부르는 요청에는 Origin이 없다(MCP 규격 필수 항목)"""
+    if origin is None:
+        return True
+    try:
+        parts = urlsplit(origin)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    return parts.scheme == "https" and any(host == h or host.endswith("." + h) for h in ORIGIN_HOSTS)
 
 
 def run_tool(params):
@@ -77,6 +91,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send(405)
 
     def do_POST(self):
+        if not origin_ok(self.headers.get("Origin")):
+            log.warning("허용하지 않은 출처")
+            self.close_connection = True
+            return self._send(403)
         size = self.headers.get("Content-Length", "")
         if self.path.split("?")[0].rstrip("/") not in ("", "/mcp") or not size.isdigit() or int(size) > MAX_BODY:
             self.close_connection = True
@@ -85,6 +103,10 @@ class Handler(BaseHTTPRequestHandler):
             msg = json.loads(self.rfile.read(int(size)))
         except ValueError:
             return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "JSON 형식이 아닙니다."}})
+        asked = self.headers.get("MCP-Protocol-Version")
+        if asked and asked not in VERSIONS and not (isinstance(msg, dict) and msg.get("method") == "initialize"):
+            return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {
+                "code": -32000, "message": "지원하는 규격: " + ", ".join(VERSIONS)}})
         reply = answer(msg)
         return self._send(202) if reply is None else self._send(200, reply)
 
